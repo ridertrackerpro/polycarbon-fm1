@@ -421,6 +421,116 @@ static void algo_turn(int32_t e)
     ui.redraw = 1;
 }
 
+/* ------------------------------------------- PolyCarbon's state (SysEx) --- */
+/* PolyCarbon sends its state to the port "PolyCarbon FM1": F0 7D 50 43 <type> ... F7 (Source/Fm1Out.h):
+ * 01 page flags dest kit | 02 five bytes of 7 jack bits | 03 pairs cc value | 04 preset index (2 bytes) and its name */
+static struct {
+    uint8_t page, flags, dest, kit;
+    uint8_t seen, shift;                 /* a state message came in; PolyCarbon's Shift */
+    uint32_t t;                          /* when the last one came */
+    char name[25];
+} pc;
+static const uint8_t KIT_TO_OPT[5] = {2, 0, 1, 4, 3};   /* PolyCarbon's kit (606 808 909 SAMPLER CR78) -> O_KIT's place */
+
+static void show_view(int v)             /* a screen without a jack going in: PolyCarbon already is there */
+{
+    if (v == ui.view)
+        return;
+    ui.view = (uint8_t)v;
+    ui.sec = 0;
+    ui.cur = 0;
+    ui.redraw = 1;
+}
+
+static void pc_page(void)                /* the page PolyCarbon is on: follow it, unless a list or the sound screens are open */
+{
+    static const uint8_t PV[6] = {V_HOME, V_ARP, V_SEQ, V_FREE, V_LOOP, V_BASS};
+    uint8_t v = PV[pc.page < 6u ? pc.page : 0u];
+    if (pc.page == 4u && (pc.flags & 2u))
+        v = V_DRUMS;
+    if (pc.page == 5u && (pc.flags & 1u))
+        v = V_SERUM;
+    if (VIEW[ui.view].grp == G_MODE && VIEW[ui.view].jl == JL_NONE)
+        show_view(v);
+}
+
+static int pc_section(void)              /* the section whose four knobs are PolyCarbon's ESP knobs now */
+{
+    switch (pc.page) {
+    case 1: return S_ARP;
+    case 2: return S_SEQ;
+    case 3: return S_FREE;
+    case 4: return (pc.flags & 2u) ? S_DRUMS : S_LOOP;
+    case 5: return (pc.flags & 1u) ? S_SERUM : S_BASS;
+    default: return S_HOME;
+    }
+}
+
+static void cc_in(uint32_t cc, uint32_t v)   /* a controller PolyCarbon saw (Korg, FM-1, Ableton, a preset): show it */
+{
+    uint32_t s, k, d;
+    if (cc == 11u || cc == 88u || cc == 89u || cc == 90u) {   /* ESP: the knobs of the page's own section */
+        int ps = pc_section();
+        for (k = 0; k < 4u; k++)
+            if (SEC[ps].p[k].name && SEC[ps].p[k].cc == cc)
+                pv[ps][k] = (uint8_t)v;
+        return;
+    }
+    if (pc.page == 0u) {                 /* HOME: the mixer and the Serum volumes */
+        for (d = 0; d < 7u; d++)
+            if (MIX_CC[d] == cc) {
+                mix_v[d] = (uint8_t)v;
+                return;
+            }
+        for (d = 0; d < 6u; d++)
+            if (SRM_CC[d] == cc) {
+                srm_v[d] = (uint8_t)v;
+                return;
+            }
+    }
+    for (s = 0; s < (uint32_t)NSEC; s++)
+        for (k = 0; k < 4u; k++)
+            if (SEC[s].p[k].name && SEC[s].p[k].cc == cc && SEC[s].p[k].kind != K_PROG)
+                pv[s][k] = (uint8_t)v;
+}
+
+int app_sysex(const uint8_t *p, uint32_t n)
+{
+    uint32_t i, b;
+    if (n < 5u || p[0] != 0x7Du || p[1] != 0x50u || p[2] != 0x43u)
+        return 0;
+    pc.seen = 1;
+    pc.t = plat_ms();
+    if (p[3] == 1u && n >= 8u) {
+        uint8_t old = pc.page;
+        pc.page = p[4] & 127u;
+        pc.flags = p[5] & 127u;
+        pc.dest = p[6] & 127u;
+        pc.kit = p[7] & 127u;
+        pc.shift = (uint8_t)((pc.flags >> 4) & 1u);
+        pv[S_SERUM2][0] = (uint8_t)((pc.dest % 7u * 128u + 64u) / 7u);
+        pv[S_DRUMS][0] = (uint8_t)((KIT_TO_OPT[pc.kit % 5u] * 128u + 64u) / 5u);
+        if (pc.page != old)
+            pc_page();
+    } else if (p[3] == 2u && n >= 9u) {
+        for (i = 0; i < 5u; i++)
+            for (b = 0; b < 7u; b++)
+                if (i * 7u + b < (uint32_t)NJACK)
+                    jack_on[i * 7u + b] = (uint8_t)((p[4u + i] >> b) & 1u);
+    } else if (p[3] == 3u) {
+        for (i = 4; i + 1u < n; i += 2u)
+            cc_in(p[i], p[i + 1u]);
+    } else if (p[3] == 4u && n >= 6u) {
+        uint32_t idx = (uint32_t)(p[4] & 127u) << 7 | (p[5] & 127u);
+        set.program = (uint8_t)(idx > 127u ? 127u : idx);
+        for (i = 0; i < 24u && 6u + i < n; i++)
+            pc.name[i] = (char)p[6u + i];
+        pc.name[i] = 0;
+    }
+    ui.redraw = 1;
+    return 1;
+}
+
 /* ---------------------------------------------------------------- input --- */
 static void midi_in(void)
 {
@@ -513,7 +623,7 @@ static void leds(void)
 /* ----------------------------------------------------------------- draw --- */
 static void draw_header(void)
 {
-    char t[24];
+    char t[44];
     const view_t *vw = &VIEW[ui.view];
     uint16_t col = GRP_COLOR[vw->grp];
     uint32_t now = plat_ms();
@@ -523,17 +633,19 @@ static void draw_header(void)
         x = cv_text(10, 6, &FONT_B, ui.msg[0], C_WHITE);
         cv_text(x + 8, 6, &FONT_B, ui.msg[1], col);
     } else {
-        cv_text(10, 6, &FONT_B, vw->name, col);
+        char n[8];
+        int sh = ui.shift || pc.shift;
+        cv_text(10, 2, &FONT_B, vw->name, col);
         t[0] = 'P';
         t[1] = 0;
-        {
-            char n[8];
-            int_text((int)set.program + 1, n);
-            text_cat(t, n);
+        int_text((int)set.program + 1, n);
+        text_cat(t, n);
+        if (pc.seen && pc.name[0]) {
+            text_cat(t, "  ");
+            text_cat(t, pc.name);
         }
-        x = 150;
-        cv_text(x, 10, &FONT_XS, t, C_GRAY);
-        if (ui.shift) {
+        cv_text(10, 20, &FONT_XS, t, C_GRAY);
+        if (sh) {
             cv_rect(196, 6, 38, 20, col);
             cv_text(200, 10, &FONT_XS, "SHIFT", C_BLACK);
         } else {
@@ -682,8 +794,12 @@ static void draw_keys(void)
         int_text((int)set.chan + 1, n);
         cv_text(140, 36, &FONT_XS, n, col);
     }
+    {
+        int live = pc.seen && plat_ms() - pc.t < 4000u;
+        cv_text(180, 36, &FONT_XS, live ? "PolyCarbon OK" : "PolyCarbon --", live ? col : C_DIM);
+    }
     if (set_dirty)
-        cv_text(180, 36, &FONT_XS, "SAVE: tieni premuto", C_DIM);
+        cv_text(4, 48, &FONT_XS, "SAVE: tieni premuto 1 secondo", C_DIM);
     cv_blit(0, 180);
 }
 
