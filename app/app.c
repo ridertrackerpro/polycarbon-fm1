@@ -604,11 +604,31 @@ static void cc_in(uint32_t cc, uint32_t v)   /* a controller PolyCarbon saw (Kor
                 pv[s][k] = (uint8_t)v;
 }
 
+static uint32_t state_sum(void)          /* a cheap sum of everything the screens show from PolyCarbon: redraw only when it changes */
+{
+    uint32_t h = pc.seen, i, k;
+    for (i = 0; i < (uint32_t)NSEC; i++)
+        for (k = 0; k < 4u; k++)
+            h = h * 31u + pv[i][k];
+    for (i = 0; i < 7u; i++)
+        h = h * 31u + mix_v[i];
+    for (i = 0; i < 6u; i++)
+        h = h * 31u + srm_v[i];
+    for (i = 0; i < (uint32_t)NJACK; i++)
+        h = h * 31u + jack_on[i];
+    for (i = 0; i < 37u; i++)
+        h = h * 31u + pc.sq[i];
+    for (i = 0; i < 24u && pc.name[i]; i++)
+        h = h * 31u + (uint8_t)pc.name[i];
+    return h * 31u + pc.page * 7u + pc.flags + set.program;
+}
+
 int app_sysex(const uint8_t *p, uint32_t n)
 {
-    uint32_t i, b;
+    uint32_t i, b, before;
     if (n < 5u || p[0] != 0x7Du || p[1] != 0x50u || p[2] != 0x43u)
         return 0;
+    before = state_sum();
     pc.seen = 1;
     pc.t = plat_ms();
     if (p[3] == 1u && n >= 8u) {
@@ -654,7 +674,8 @@ int app_sysex(const uint8_t *p, uint32_t n)
             pc.name[i] = (char)p[6u + i];
         pc.name[i] = 0;
     }
-    ui.redraw = 1;
+    if (state_sum() != before || (ui.view == V_LEVELS && p[3] == 6u))
+        ui.redraw = 1;
     return 1;
 }
 
@@ -1081,8 +1102,9 @@ void app_frame(void)
     }
     if (now - last_ms >= 100u) {          /* the knobs' brightness after a turn goes back down */
         last_ms = now;
-        if (ui.turn_t[0] || ui.turn_t[1] || ui.turn_t[2] || ui.turn_t[3])
-            ui.redraw = 1;
+        for (int q = 0; q < 4; q++)       /* a knob's highlight fading after a turn */
+            if (ui.turn_t[q] && now - ui.turn_t[q] < 400u)
+                ui.redraw = 1;
     }
     if (ui.redraw) {
         ui.redraw = 0;
