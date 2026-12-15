@@ -7,3 +7,15 @@ Parte da CTL-1 di Charles Vestal ([charlesvestal/fm1-ctl](https://github.com/cha
 Stato: in costruzione. La specifica (mappa dei pulsanti, regole di interfaccia, luci) e' in `docs/polycarbon/SPECIFICA_FM1.md`.
 
 Compilare: vedi `BUILDING.md` (serve Linux x86-64).
+
+## Stato del firmware (prima versione, NON ancora compilata)
+
+- `app/` = il firmware PolyCarbon FM1 (app.c, app.h, fm1.toml, words.tsv), scritto sul template di fm1-base.
+- `reference/ctl1-app/` = l'app CTL-1 originale, tenuta solo come riferimento (non viene compilata).
+- Fatto: barra in alto (pagina, preset, SHIFT), HOME con mixer a 7 barre, schermate a 4 manopole (K1-K4) per SUONO,
+  filtri, inviluppi, MG, BASS/SERUM/DRUMS/ARP/SEQ/FREE/LIVE LOOP, elenchi dei 35 jack (SELECT sceglie, ALGO dentro/fuori),
+  PRESET (Program Change), REC = SHIFT (Channel Pressure), OCT-/OCT+, tasti = note con velocita', luci pulsanti al massimo.
+- Da fare: schermo che segue PolyCarbon (serve l'uscita di stato lato PolyCarbon), SEQ a 16 step sui tasti bianchi,
+  verifica delle mappe ESP per pagina (valori e nomi), test sul Linux.
+
+Compilare: `./build.sh --host` (simulatore), `./build.sh --web` (emulatore nel browser), `./build.sh` (firmware .fwsc).

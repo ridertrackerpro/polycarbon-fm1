@@ -1,87 +1,729 @@
 /* SPDX-License-Identifier: MPL-2.0
- * Copyright (C) 2026 Charles Vestal */
-/* CTL-1 on fm1-base: the app's unity build (compiled into fm1-base's, after the platform and its lib/touch.c) and
- * the glue between fm1-base's contract (app.h) and Ctl's parts: the settings (project.c), the engine (engine.c), the
- * UI (ui.c) and the GM synth (dsp/gm.c, its own -O2 unit). */
-#include "project.c"
-#include "engine.c"
-#include "ui.c"
+ * Copyright (C) 2026 Marco Carbone
+ * Structure (the contract, touch, the draw bands) from the fm1-base template and CTL-1, Copyright (C) 2026
+ * Charles Vestal */
+/* PolyCarbon FM1: the FM-1 as the controller of the PolyCarbon synth. It makes no sound: it sends notes, controllers,
+ * jack events (NRPN), Shift (channel pressure), program changes and the tempo to PolyCarbon over USB MIDI, and
+ * shows every control it moves. Part of the unity build (device/unity.c, host/plat_host.c), after the platform:
+ * gfx.c is in scope. The design is in docs/polycarbon/SPECIFICA_FM1.md.
+ *
+ *   buttons   each is a group of screens: press it for its first screen, press it again for its second
+ *   K1..K4    the screen's four values        SELECT  section / list line / mixer channel
+ *   ALGO      on a list of jacks: right = jack in, left = jack out   PRESET  PolyCarbon's preset (program change)
+ *   REC       SHIFT (held)    SAVE  held a second: saves the settings    OCT- OCT+  octave of the notes
+ *   keys      notes, with the velocity read from the keys
+ * Every light is lit at full: the screen says where you are, the button of the group you are in blinks. */
+#include "fastmath.h"
 
-/* MIDI out: to the ports, and to the onboard synth (channel messages only: its queue is single-writer, and this
- * runs under the lock or in the tick; with Sound off no notes, but programs and controllers still set) */
-static volatile uint8_t in_tick;
-#if defined(PLAT_HOST) && PLAT_SMK37
-static uint32_t smk_host_trs_pkt;
-#endif
-void ctl_send(uint32_t pkt, uint32_t to)
+/* ------------------------------------------------------------- settings --- */
+#define SET_MAGIC 0x50434631u            /* "PCF1": another magic loads the defaults */
+typedef struct {
+    uint32_t magic;
+    uint8_t chan;                        /* MIDI channel 0..15 */
+    uint8_t program;                     /* the last program change sent */
+    int8_t octave;                       /* -3 .. +3 */
+    uint8_t rsv;
+} settings_t;
+static settings_t set;
+static uint8_t set_dirty;
+
+static void settings_defaults(void)
 {
-    uint32_t f = 0;
-    if (!in_tick)
-        f = plat_lock();
-#if defined(PLAT_HOST) && PLAT_SMK37
-    if (to & (TO_USB | TO_TRS))
-        smk_host_trs_pkt = pkt;
-#endif
-    if (to & (TO_USB | TO_BLE | TO_TRS))
-        plat_midi_send(pkt, to & (TO_USB | TO_BLE | TO_TRS));
-    if ((to & TO_SYNTH) || ((to & (TO_USB | TO_BLE)) && !(to & TO_NOSYNTH))) {
-        uint32_t st = (pkt >> 8) & 0xFFu;
-        if (st >= 0x80u && st < 0xF0u && (proj.sound != SOUND_OFF || st >= 0xB0u))
-            gm_midi(st, (pkt >> 16) & 0x7Fu, (pkt >> 24) & 0x7Fu);
+    set.magic = SET_MAGIC;
+    set.chan = 0;
+    set.program = 0;
+    set.octave = 0;
+    set.rsv = 0;
+}
+
+static void settings_load(void)
+{
+    if (plat_store_load(OBJ_SETTINGS, &set, sizeof set) != (int)sizeof set || set.magic != SET_MAGIC || set.chan > 15u ||
+        set.program > 127u || set.octave < -3 || set.octave > 3)
+        settings_defaults();
+}
+
+void app_init(void) { settings_load(); }
+void app_render(int32_t *lr, uint32_t n, uint32_t master_q12)   /* no sound */
+{
+    uint32_t i;
+    (void)master_q12;
+    for (i = 0; i < 2u * n; i++)
+        lr[i] = 0;
+}
+void app_panic(void) {}
+
+/* ----------------------------------------------------------------- MIDI --- */
+static uint32_t pkt3(uint32_t st, uint32_t d1, uint32_t d2) { return (st >> 4) | st << 8 | d1 << 16 | d2 << 24; }
+static void midi_out(uint32_t pkt) { plat_midi_send(pkt, TO_USB); }
+static void send_cc(uint32_t num, uint32_t v) { midi_out(pkt3(0xB0u | set.chan, num & 127u, v & 127u)); }
+static void send_shift(uint32_t v) { midi_out(pkt3(0xD0u | set.chan, v & 127u, 0)); }   /* channel pressure */
+static void send_program(uint32_t p) { midi_out(pkt3(0xC0u | set.chan, p & 127u, 0)); }
+static void send_jack(uint32_t jack, int in)   /* the patch panel's NRPN: 99 = 4 in / 5 out, 98 = jack, 6 = jack */
+{
+    send_cc(99, in ? 4u : 5u);
+    send_cc(98, jack);
+    send_cc(6, jack);
+}
+
+/* ------------------------------------------------------------------ jacks --- */
+#define NJACK 35
+static const char *const JACK_NAME[NJACK] = {
+    "ARP", "SEQ", "SPLIT", "HOLD", "SUB", "OCT", "LIVE LOOP", "FOLLOW", "BASS", "HOME", "SERUM", "HPF MG", "DRUMS", "FREE",
+    "KICK LFO", "WIDER", "BOTH", "PING PONG", "UNISON", "DETUNE", "WHITE", "REV FREEZE", "DLY FREEZE", "DLY DARK", "DLY FB",
+    "DRIVE", "DRIVE TONE", "DRIVE MIX", "SAT", "REV", "REV L", "REV DARK", "DLY", "DLY TIME", "EFX D/W"};
+static uint8_t jack_on[NJACK];
+static const uint8_t JL_ALL[NJACK] = {0, 1, 2, 3, 13, 6, 12, 8, 10, 9, 4, 5, 7, 11, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
+                                      24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34};
+static const uint8_t JL_ARP2[] = {2, 3, 7};
+static const uint8_t JL_FX[] = {29, 30, 31, 21, 32, 33, 24, 23, 22};
+static const uint8_t JL_FX2[] = {25, 26, 27, 28, 20, 17, 34, 14, 4};
+static const uint8_t JL_LFO2[] = {15, 16, 18, 19, 5};
+typedef struct { const uint8_t *id; uint8_t n; } jlist_t;
+enum { JL_NONE, JL_A, JL_B, JL_C, JL_D, JL_E, NJL };
+static const jlist_t JLIST[NJL] = {
+    {0, 0}, {JL_ALL, NJACK}, {JL_ARP2, 3}, {JL_FX, 9}, {JL_FX2, 9}, {JL_LFO2, 5}};
+
+static void jack_set(int j, int in)
+{
+    if (j < 0 || j >= NJACK)
+        return;
+    jack_on[j] = (uint8_t)(in != 0);
+    send_jack((uint32_t)j, in);
+}
+
+/* ------------------------------------------------------------- sections --- */
+enum { K_PCT, K_CH, K_ZN, K_TEMPO, K_PROG };   /* percent / named choice / numbered zones / tempo / preset */
+typedef struct {
+    const char *name;                    /* 0: the knob is not used */
+    uint8_t cc, kind, n, def;            /* n: the choice's or zones' count; def: the starting value */
+    const char *const *opt;
+} prm_t;
+typedef struct { const char *title; prm_t p[4]; } sec_t;
+
+static const char *const O_WAVE1[4] = {"Triangolo", "Dente", "Quadra", "Rumore"};
+static const char *const O_WAVE2[4] = {"Triangolo", "Dente", "Quadra", "Ring"};
+static const char *const O_SCALE[4] = {"32'", "16'", "8'", "4'"};
+static const char *const O_KIT[5] = {"808", "909", "606", "CR78", "SAMPLER"};
+static const char *const O_NOTE[10] = {"LIBERO", "FISSO", "OTTAVA", "OTT. SOTTO", "QUINTA", "QUINTA-OTT", "303", "MINORE",
+                                       "TECHNO", "MORODER"};
+static const char *const O_RHY[8] = {"PIENO", "CONTRATT.", "SINCOPE", "QUARTI", "GALOPPO", "ROLLING", "OFFBEAT 16", "RADO"};
+static const char *const O_DIV[4] = {"CONTINUO", "1/4", "1/8", "1/16"};
+static const char *const O_SERUM[7] = {"SERUM 1", "SERUM 2", "SERUM 3", "SERUM 4", "SERUM 5", "SERUM 6", "SERUM 7"};
+
+#define PCT(nm, c, d) {nm, c, K_PCT, 0, d, 0}
+#define CHO(nm, c, n, o) {nm, c, K_CH, n, 0, o}
+#define ZON(nm, c, n) {nm, c, K_ZN, n, 0, 0}
+#define NOP {0, 0, 0, 0, 0, 0}
+enum { S_HOME, S_ARP, S_SEQ, S_FREE, S_LOOP, S_DRUMS, S_BASS, S_SERUM, S_SERUM2, S_VCO1, S_VCO2, S_FM, S_EG1, S_EG2, S_MG,
+       S_HPF, S_LPF, S_SAVE, S_SAVE2, NSEC };
+static const sec_t SEC[NSEC] = {
+    [S_HOME] = {"MIXER", {PCT("Volume", 5, 100), PCT("Sidechain", 11, 127), {"Tempo", 91, K_TEMPO, 0, 64, 0}, PCT("Serum", 12, 100)}},
+    [S_ARP] = {"ARPEGGIO", {PCT("Tipo", 11, 0), PCT("Ottave", 88, 0), PCT("ESP 3", 89, 0), PCT("ESP 4", 90, 0)}},
+    [S_SEQ] = {"SEQUENCER", {ZON("Variazione", 11, 21), ZON("Slot", 88, 8), PCT("Velocita'", 89, 0), NOP}},
+    [S_FREE] = {"FREE", {PCT("ESP 1", 11, 0), PCT("ESP 2", 88, 0), PCT("ESP 3", 89, 0), PCT("ESP 4", 90, 0)}},
+    [S_LOOP] = {"LIVE LOOP", {PCT("ESP 1", 11, 0), PCT("ESP 2", 88, 0), PCT("ESP 3", 89, 0), {"Tempo", 91, K_TEMPO, 0, 64, 0}}},
+    [S_DRUMS] = {"DRUMS", {CHO("Kit", 11, 5, O_KIT), PCT("Sidechain", 71, 0), PCT("Passa-alto", 28, 0), {"Tempo", 91, K_TEMPO, 0, 64, 0}}},
+    [S_BASS] = {"BASS", {CHO("Note", 11, 10, O_NOTE), CHO("Ritmo", 88, 8, O_RHY), CHO("Divisione", 89, 4, O_DIV), PCT("Gate", 90, 64)}},
+    [S_SERUM] = {"SERUM  disegno", {CHO("Note", 11, 10, O_NOTE), CHO("Ritmo", 88, 8, O_RHY), CHO("Divisione", 89, 4, O_DIV), PCT("Gate", 90, 64)}},
+    [S_SERUM2] = {"SERUM  strumento", {CHO("Strumento", 18, 7, O_SERUM), NOP, NOP, NOP}},
+    [S_VCO1] = {"VCO 1", {CHO("Onda", 77, 4, O_WAVE1), PCT("Growl", 14, 64), CHO("Scala", 15, 4, O_SCALE), PCT("Mix", 20, 100)}},
+    [S_VCO2] = {"VCO 2", {CHO("Onda", 82, 4, O_WAVE2), PCT("Pitch", 19, 64), CHO("Scala", 22, 4, O_SCALE), PCT("Mix", 21, 100)}},
+    [S_FM] = {"MODULAZIONE FM", {PCT("FM MG", 12, 0), PCT("FM EG1", 93, 0), NOP, NOP}},
+    [S_EG1] = {"EG 1", {PCT("Delay", 24, 0), PCT("Attacco", 23, 0), PCT("Rilascio", 26, 30), NOP}},
+    [S_EG2] = {"EG 2", {PCT("Attacco", 73, 0), PCT("Decadimento", 75, 40), PCT("Sustain", 70, 100), PCT("Rilascio", 72, 30)}},
+    [S_MG] = {"MG (LFO)", {PCT("Forma", 76, 0), PCT("Frequenza", 27, 40), PCT("FM MG", 12, 0), NOP}},
+    [S_HPF] = {"FILTRO PASSA-ALTO", {PCT("Cutoff", 28, 0), PCT("Picco", 29, 0), PCT("Mod MG", 30, 0), PCT("Mod EG2", 31, 0)}},
+    [S_LPF] = {"FILTRO PASSA-BASSO", {PCT("Cutoff", 74, 127), PCT("Picco", 71, 0), PCT("Mod MG", 85, 0), PCT("Mod EG2", 79, 0)}},
+    [S_SAVE] = {"PRESET E TEMPO", {{"Preset", 0, K_PROG, 0, 0, 0}, {"Tempo", 91, K_TEMPO, 0, 64, 0}, PCT("Volume", 7, 100), NOP}},
+    [S_SAVE2] = {"ACCORDATURA", {PCT("Master tune", 18, 64), PCT("Portamento", 5, 0), NOP, NOP}},
+};
+static uint8_t pv[NSEC][4];              /* what each knob shows (and last sent): 0..127 */
+
+/* ---------------------------------------------------------------- views --- */
+enum { G_MODE, G_SOUND, G_SYS, NGRP };
+static const uint16_t GRP_COLOR[NGRP] = {RGB(255, 176, 40), RGB(70, 200, 210), RGB(190, 130, 255)};
+enum { V_HOME, V_JACKS, V_ARP, V_ARP2, V_SEQ, V_FREE, V_LOOP, V_DRUMS, V_BASS, V_SERUM, V_FX, V_FX2, V_OSC, V_ENV, V_LFO,
+       V_LFO2, V_FILT, V_SAVE, V_SAVE2, NV };
+typedef struct {
+    const char *name;
+    uint8_t grp, sec0, nsec, jl, page_jack;   /* page_jack: the jack put in when the screen opens (255: none) */
+} view_t;
+static const view_t VIEW[NV] = {
+    [V_HOME] = {"HOME", G_MODE, S_HOME, 1, JL_NONE, 9},
+    [V_JACKS] = {"TUTTI I JACK", G_MODE, 0, 0, JL_A, 255},
+    [V_ARP] = {"ARP", G_MODE, S_ARP, 1, JL_NONE, 0},
+    [V_ARP2] = {"SPLIT E HOLD", G_MODE, 0, 0, JL_B, 255},
+    [V_SEQ] = {"SEQ", G_MODE, S_SEQ, 1, JL_NONE, 1},
+    [V_FREE] = {"FREE", G_MODE, S_FREE, 1, JL_NONE, 13},
+    [V_LOOP] = {"LIVE LOOP", G_MODE, S_LOOP, 1, JL_NONE, 6},
+    [V_DRUMS] = {"DRUMS", G_MODE, S_DRUMS, 1, JL_NONE, 12},
+    [V_BASS] = {"BASS", G_MODE, S_BASS, 1, JL_NONE, 8},
+    [V_SERUM] = {"SERUM", G_MODE, S_SERUM, 2, JL_NONE, 10},
+    [V_FX] = {"EFFETTI 1", G_SOUND, 0, 0, JL_C, 255},
+    [V_FX2] = {"EFFETTI 2", G_SOUND, 0, 0, JL_D, 255},
+    [V_OSC] = {"OSCILLATORI", G_SOUND, S_VCO1, 3, JL_NONE, 255},
+    [V_ENV] = {"INVILUPPI", G_SOUND, S_EG1, 2, JL_NONE, 255},
+    [V_LFO] = {"MG E MODULAZIONI", G_SOUND, S_MG, 1, JL_NONE, 255},
+    [V_LFO2] = {"VOCI", G_SOUND, 0, 0, JL_E, 255},
+    [V_FILT] = {"FILTRI", G_SOUND, S_HPF, 2, JL_NONE, 255},
+    [V_SAVE] = {"PRESET", G_SYS, S_SAVE, 1, JL_NONE, 255},
+    [V_SAVE2] = {"ACCORDATURA", G_SYS, S_SAVE2, 1, JL_NONE, 255},
+};
+/* the button of each group: its first and its second screen (255: none) */
+static const uint8_t BTN_V[NB][2] = {
+    [B_FX] = {V_FX, V_FX2},    [B_SEL] = {V_OSC, 255},  [B_ENV] = {V_ENV, 255},   [B_LFO] = {V_LFO, V_LFO2},
+    [B_EDIT] = {V_FILT, 255},  [B_GLO] = {V_BASS, V_SERUM}, [B_HOME] = {V_HOME, V_JACKS}, [B_SAVE] = {V_SAVE, V_SAVE2},
+    [B_ARP] = {V_ARP, V_ARP2}, [B_SEQ] = {V_SEQ, V_FREE}, [B_PLAY] = {V_LOOP, V_DRUMS}, [B_REC] = {255, 255},
+    [B_OCTDN] = {255, 255},    [B_OCTUP] = {255, 255},
+};
+static const char *const BTN_NAME[NB] = {"FX", "SEL", "ENV", "LFO", "EDIT", "GLO", "HOME", "SAVE", "ARP", "SEQ", "PLAY",
+                                         "REC", "OCT-", "OCT+"};
+
+static struct {
+    uint8_t view, sec;                   /* the screen, and its section (SELECT) */
+    uint8_t cur;                         /* a list's line; HOME: the mixer channel */
+    uint8_t serum;                       /* HOME: the Serum whose volume K4 sets (ALGO) */
+    uint8_t shift;                       /* REC held */
+    uint8_t redraw;
+    uint32_t keys, btn;
+    uint8_t vel[NKEYS];
+    uint32_t save_t;                     /* SAVE went down (0: not held) */
+    char msg[2][24];
+    uint32_t msg_until;
+    uint32_t turn_t[4];                  /* when each knob was last turned */
+} ui;
+/* HOME's mixer: the seven channels of PolyCarbon's mixer, the controller of each, and their volumes */
+static const char *const MIX_NAME[7] = {"ARP", "SEQ", "FREE", "LOOP", "BASS", "SUB", "DRUMS"};
+static const uint8_t MIX_CC[7] = {5, 18, 93, 31, 79, 27, 26};
+static uint8_t mix_v[7] = {100, 100, 100, 100, 100, 100, 100};
+static const uint8_t SRM_CC[6] = {12, 30, 85, 76, 23, 70};
+static uint8_t srm_v[6] = {100, 100, 100, 100, 100, 100};
+
+/* ----------------------------------------------------------------- text --- */
+static void text_cat(char *d, const char *s)
+{
+    while (*d)
+        d++;
+    while (*s)
+        *d++ = *s++;
+    *d = 0;
+}
+static void int_text(int32_t v, char *b)
+{
+    char t[12];
+    int n = 0;
+    uint32_t u = (uint32_t)(v < 0 ? -v : v);
+    do
+        t[n++] = (char)('0' + u % 10u);
+    while ((u /= 10u) && n < 11);
+    if (v < 0)
+        *b++ = '-';
+    while (n)
+        *b++ = t[--n];
+    *b = 0;
+}
+void app_say(const char *a, const char *b)
+{
+    uint32_t i;
+    for (i = 0; i < 23u && a && a[i]; i++)
+        ui.msg[0][i] = a[i];
+    ui.msg[0][i] = 0;
+    for (i = 0; i < 23u && b && b[i]; i++)
+        ui.msg[1][i] = b[i];
+    ui.msg[1][i] = 0;
+    ui.msg_until = plat_ms() + 1300u;
+    ui.redraw = 1;
+}
+
+/* the value of a knob as words: percent, the choice's name, the zone's number, BPM, the preset */
+static void value_text(const prm_t *p, int v, char *t)
+{
+    t[0] = 0;
+    if (p->kind == K_CH) {
+        int i = v * p->n / 128;
+        text_cat(t, p->opt[i < p->n ? i : p->n - 1]);
+    } else if (p->kind == K_ZN) {
+        int i = v * p->n / 128;
+        char n[8];
+        int_text((i < p->n ? i : p->n - 1) + 1, n);
+        text_cat(t, n);
+    } else if (p->kind == K_TEMPO) {
+        if (v == 0) {
+            text_cat(t, "HOST");
+        } else {
+            char n[8];
+            int_text(v + 56, n);
+            text_cat(t, n);
+        }
+    } else if (p->kind == K_PROG) {
+        char n[8];
+        int_text((int)set.program + 1, n);
+        text_cat(t, n);
+    } else {
+        char n[8];
+        int_text(v * 100 / 127, n);
+        text_cat(t, n);
+        text_cat(t, "%");
     }
-    if (!in_tick)
-        plat_unlock(f);
 }
 
-/* ---- the contract */
-static uint8_t synth_ok;
-void app_init(void)
+/* ----------------------------------------------------------- the knobs --- */
+static int32_t accel(int k, int32_t e)
 {
-    project_load();                      /* defaults when nothing (or another format) is saved */
-    if (!synth_ok)
-        synth_ok = gm_init() == 0;       /* the onboard GM synth, once */
+    uint32_t now = plat_ms(), dt = now - ui.turn_t[k];
+    ui.turn_t[k] = now;
+    return e * (dt < 20u ? 4 : dt < 50u ? 2 : 1);
 }
-void app_render(int32_t *lr, uint32_t n, uint32_t gain_q12)
+
+static int cur_sec(void) { return VIEW[ui.view].sec0 + ui.sec; }
+static const prm_t *knob_prm(int k)      /* the knob's parameter on this screen; HOME's two change with SELECT and ALGO */
 {
-    if (proj.sound == SOUND_OFF)
-        gm_skip(lr, n);
-    else
-        gm_render(lr, n, gain_q12);
+    return &SEC[cur_sec()].p[k];
 }
-void app_quiet(int32_t *lr, uint32_t n) { gm_skip(lr, n); }
-void app_overload(void) { gm_overload(); }
-void app_panic(void) { gm_panic(); }
-void app_tick(void)
+
+static void knob_turn(int k, int32_t e)
 {
-    in_tick = 1;
-    engine_tick();
-    in_tick = 0;
+    const view_t *vw = &VIEW[ui.view];
+    const prm_t *p;
+    uint8_t *v;
+    uint32_t cc;
+    int nv;
+    if (vw->nsec == 0)
+        return;
+    p = knob_prm(k);
+    if (!p->name)
+        return;
+    v = &pv[cur_sec()][k];
+    cc = p->cc;
+    if (ui.view == V_HOME && k == 0) {   /* the selected mixer channel */
+        v = &mix_v[ui.cur];
+        cc = MIX_CC[ui.cur];
+    } else if (ui.view == V_HOME && k == 3) {   /* the volume of the Serum chosen with ALGO */
+        v = &srm_v[ui.serum];
+        cc = SRM_CC[ui.serum];
+    }
+    if (p->kind == K_CH || p->kind == K_ZN) {
+        int idx = *v * p->n / 128, ni = idx + (e > 0 ? 1 : -1);
+        if (ni < 0 || ni >= p->n)
+            return;
+        nv = (ni * 128 + 64) / p->n;
+    } else if (p->kind == K_PROG) {
+        int pr = (int)set.program + (e > 0 ? 1 : -1);
+        if (pr < 0 || pr > 127)
+            return;
+        set.program = (uint8_t)pr;
+        set_dirty = 1;
+        send_program((uint32_t)pr);
+        ui.redraw = 1;
+        return;
+    } else {
+        nv = (int)*v + accel(k, e);
+        if (nv < 0) nv = 0;
+        if (nv > 127) nv = 127;
+        if (nv == *v)
+            return;
+    }
+    *v = (uint8_t)nv;
+    send_cc(cc, (uint32_t)nv);
+    ui.turn_t[k] = plat_ms();
+    ui.redraw = 1;
 }
+
+/* --------------------------------------------------------------- views --- */
+static void enter_view(int v)
+{
+    if (v == ui.view)
+        return;
+    ui.view = (uint8_t)v;
+    ui.sec = 0;
+    ui.cur = 0;
+    if (VIEW[v].page_jack != 255)       /* a page of PolyCarbon: its jack goes in (the others stay as they are) */
+        jack_set(VIEW[v].page_jack, 1);
+    app_say(VIEW[v].name, "");
+}
+
+static void button_press(int b)
+{
+    uint8_t v0 = BTN_V[b][0], v1 = BTN_V[b][1];
+    if (b == B_REC) {
+        ui.shift = 1;
+        send_shift(127);
+        ui.redraw = 1;
+    } else if (b == B_OCTDN || b == B_OCTUP) {
+        int o = set.octave + (b == B_OCTUP ? 1 : -1);
+        char t[6];
+        if (o < -3 || o > 3)
+            return;
+        set.octave = (int8_t)o;
+        set_dirty = 1;
+        t[0] = o < 0 ? '-' : '+';
+        t[1] = (char)('0' + (o < 0 ? -o : o));
+        t[2] = 0;
+        app_say("OTTAVA", t);
+    } else if (b == B_SAVE) {
+        ui.save_t = plat_ms();           /* a tap: the screen; held: the settings are saved */
+    } else if (v0 != 255) {
+        if (ui.view == v0 && v1 != 255)
+            enter_view(v1);
+        else
+            enter_view(v0);
+    }
+}
+
+static void button_release(int b)
+{
+    if (b == B_REC) {
+        ui.shift = 0;
+        send_shift(0);
+        ui.redraw = 1;
+    } else if (b == B_SAVE && ui.save_t) {   /* released before a second: the screen */
+        ui.save_t = 0;
+        if (ui.view == V_SAVE)
+            enter_view(V_SAVE2);
+        else
+            enter_view(V_SAVE);
+    }
+}
+
+static void select_turn(int32_t e)
+{
+    const view_t *vw = &VIEW[ui.view];
+    int d = e > 0 ? 1 : -1, n;
+    if (vw->jl != JL_NONE) {
+        n = JLIST[vw->jl].n;
+        if ((int)ui.cur + d >= 0 && (int)ui.cur + d < n)
+            ui.cur = (uint8_t)(ui.cur + d);
+    } else if (ui.view == V_HOME) {
+        if ((int)ui.cur + d >= 0 && (int)ui.cur + d < 7)
+            ui.cur = (uint8_t)(ui.cur + d);
+    } else if (vw->nsec > 1) {
+        if ((int)ui.sec + d >= 0 && (int)ui.sec + d < vw->nsec)
+            ui.sec = (uint8_t)(ui.sec + d);
+    }
+    ui.redraw = 1;
+}
+
+static void algo_turn(int32_t e)
+{
+    const view_t *vw = &VIEW[ui.view];
+    int d = e > 0 ? 1 : -1;
+    if (vw->jl != JL_NONE) {              /* right: the jack in; left: out */
+        int j = JLIST[vw->jl].id[ui.cur];
+        if (jack_on[j] != (d > 0)) {
+            jack_set(j, d > 0);
+            app_say(JACK_NAME[j], d > 0 ? "IN" : "OUT");
+        }
+    } else if (ui.view == V_HOME) {
+        if ((int)ui.serum + d >= 0 && (int)ui.serum + d < 6)
+            ui.serum = (uint8_t)(ui.serum + d);
+    }
+    ui.redraw = 1;
+}
+
+/* ---------------------------------------------------------------- input --- */
+static void midi_in(void)
+{
+    uint32_t pkt;
+    int port;
+    while (plat_midi_in(&pkt, &port)) {   /* PolyCarbon's state echo comes here (later); for now: a program change */
+        uint32_t st = (pkt >> 8) & 0xFFu, d1 = (pkt >> 16) & 0x7Fu;
+        if ((st & 0xF0u) == 0xC0u && d1 != set.program) {
+            set.program = (uint8_t)d1;
+            ui.redraw = 1;
+        }
+    }
+}
+
+static void input(void)
+{
+    uint32_t keys, btn = plat_buttons(), k, now = plat_ms();
+    int32_t e;
+    touch_poll();
+    keys = touch_keys();
+    midi_in();
+    for (k = 0; k < NKEYS; k++) {         /* key 0 is F3 (MIDI 53) */
+        uint32_t bit = 1u << k;
+        uint32_t note = (uint32_t)(53 + (int32_t)k + 12 * set.octave) & 127u;
+        if ((keys & bit) && !(ui.keys & bit)) {
+            ui.vel[k] = (uint8_t)touch_vel(k);
+            midi_out(pkt3(0x90u | set.chan, note, ui.vel[k] ? ui.vel[k] : 1u));
+        } else if (!(keys & bit) && (ui.keys & bit)) {
+            midi_out(pkt3(0x80u | set.chan, note, 0));
+        }
+    }
+    for (k = 0; k < NB; k++) {
+        uint32_t bit = 1u << k;
+        if ((btn & bit) && !(ui.btn & bit))
+            button_press((int)k);
+        else if (!(btn & bit) && (ui.btn & bit))
+            button_release((int)k);
+    }
+    if (ui.save_t && (btn >> B_SAVE & 1u) && now - ui.save_t >= 1000u) {   /* held: save */
+        ui.save_t = 0;
+        if (plat_store_save(OBJ_SETTINGS, &set, sizeof set) == 0) {
+            set_dirty = 0;
+            app_say("SALVATO", "");
+        } else {
+            app_say("ERRORE", "SALVATAGGIO");
+        }
+    }
+    if ((e = plat_enc(EN_SELECT)) != 0)
+        select_turn(e);
+    if ((e = plat_enc(EN_ALGO)) != 0)
+        algo_turn(e);
+    if ((e = plat_enc(EN_PRESET)) != 0) {   /* the preset, on every screen */
+        int pr = (int)set.program + (e > 0 ? 1 : -1);
+        if (pr >= 0 && pr <= 127) {
+            set.program = (uint8_t)pr;
+            set_dirty = 1;
+            send_program((uint32_t)pr);
+            ui.redraw = 1;
+        }
+    }
+    for (k = 0; k < 4u; k++)
+        if ((e = plat_enc((int)(EN_K1 + k))) != 0)
+            knob_turn((int)k, e);
+    if (keys != ui.keys || btn != ui.btn)
+        ui.redraw = 1;
+    ui.keys = keys;
+    ui.btn = btn;
+}
+void app_input_only(void) { input(); }
+
+/* --------------------------------------------------------------- lights --- */
+/* every button is lit at full; the button of the group you are in blinks (slowly on its first screen, faster on its
+ * second); PLAY is green, red while Shift is held; a key held is lit */
+static void leds(void)
+{
+    uint32_t now = plat_ms(), lb = (1u << NB) - 1u, b;
+    for (b = 0; b < (uint32_t)NB; b++)
+        if (BTN_V[b][0] == ui.view || BTN_V[b][1] == ui.view) {
+            uint32_t period = BTN_V[b][1] == ui.view ? 160u : 400u;
+            if ((now / period) & 1u)
+                lb &= ~(1u << b);
+        }
+    if (ui.shift)
+        lb |= 1u << B_REC;
+    plat_play_red(ui.shift);
+    plat_glow(1);
+    plat_leds(lb, ui.keys);
+}
+
+/* ----------------------------------------------------------------- draw --- */
+static void draw_header(void)
+{
+    char t[24];
+    const view_t *vw = &VIEW[ui.view];
+    uint16_t col = GRP_COLOR[vw->grp];
+    uint32_t now = plat_ms();
+    int32_t x;
+    cv_begin(240, 32, C_BLACK);
+    if (now < ui.msg_until) {
+        x = cv_text(10, 6, &FONT_B, ui.msg[0], C_WHITE);
+        cv_text(x + 8, 6, &FONT_B, ui.msg[1], col);
+    } else {
+        cv_text(10, 6, &FONT_B, vw->name, col);
+        t[0] = 'P';
+        t[1] = 0;
+        {
+            char n[8];
+            int_text((int)set.program + 1, n);
+            text_cat(t, n);
+        }
+        x = 150;
+        cv_text(x, 10, &FONT_XS, t, C_GRAY);
+        if (ui.shift) {
+            cv_rect(196, 6, 38, 20, col);
+            cv_text(200, 10, &FONT_XS, "SHIFT", C_BLACK);
+        } else {
+            cv_text(200, 10, &FONT_XS, "SHIFT", C_DIM);
+        }
+    }
+    cv_blit(0, 0);
+}
+
+static void draw_knob(int32_t x, int k, const prm_t *p, int v, uint16_t col, int hot)
+{
+    char t[24];
+    int32_t h = 64, fill;
+    uint32_t i;
+    cv_rect(x, 30, 50, h, C_LINE);
+    if (!p->name) {
+        cv_text(x + 4, 34 + h, &FONT_XS, "-", C_DIM);
+        return;
+    }
+    if (p->kind == K_CH || p->kind == K_ZN) {   /* positions: one slot each, the current one lit */
+        int n = p->n, cur = v * n / 128;
+        int32_t sh = h / (n < 12 ? n : 12);
+        if (cur >= n) cur = n - 1;
+        if (n <= 12) {
+            for (i = 0; i < (uint32_t)n; i++)
+                cv_rect(x + 2, 30 + h - (int32_t)(i + 1) * sh + 1, 46, sh - 2, (int)i == cur ? col : C_DIM);
+        } else {
+            fill = h * (cur + 1) / n;
+            cv_rect(x + 2, 30 + h - fill, 46, fill, col);
+        }
+    } else {
+        fill = (h - 4) * v / 127;
+        cv_rect(x + 2, 30 + h - 2 - fill, 46, fill, hot ? C_WHITE : col);
+    }
+    value_text(p, v, t);
+    cv_text(x, 98, &FONT_B, t, hot ? C_WHITE : col);
+    cv_text(x, 118, &FONT_XS, p->name, C_GRAY);
+    {
+        char kk[4] = {'K', (char)('1' + k), 0, 0};
+        cv_text(x + 36, 130, &FONT_XS, kk, C_DIM);
+    }
+}
+
+static void draw_home(uint16_t col)   /* the mixer: seven bars, the chosen channel bright */
+{
+    uint32_t i;
+    for (i = 0; i < 7u; i++) {
+        int32_t x = 4 + (int32_t)i * 33, fill = 70 * mix_v[i] / 127;
+        cv_rect(x, 22, 28, 72, C_LINE);
+        cv_rect(x + 2, 22 + 72 - 2 - fill, 24, fill, i == ui.cur ? C_WHITE : col);
+        cv_text(x, 100, &FONT_XS, MIX_NAME[i], i == ui.cur ? C_WHITE : C_GRAY);
+    }
+}
+
+static void draw_list(uint16_t col)   /* a list of jacks: the line chosen with SELECT, ON / OFF */
+{
+    const jlist_t *jl = &JLIST[VIEW[ui.view].jl];
+    int32_t first = (int32_t)ui.cur - 3, i;
+    if (first < 0)
+        first = 0;
+    if (first + 7 > (int32_t)jl->n)
+        first = (int32_t)jl->n - 7 < 0 ? 0 : (int32_t)jl->n - 7;
+    for (i = 0; i < 7 && first + i < (int32_t)jl->n; i++) {
+        int j = jl->id[first + i];
+        int32_t y = 20 + i * 17;
+        int sel = first + i == (int32_t)ui.cur;
+        if (sel)
+            cv_rect(2, y - 1, 236, 16, C_LINE);
+        cv_text(10, y, &FONT_XS, JACK_NAME[j], sel ? C_WHITE : C_GRAY);
+        cv_text(190, y, &FONT_XS, jack_on[j] ? "ON" : "OFF", jack_on[j] ? col : C_DIM);
+    }
+}
+
+static void draw_body(void)
+{
+    const view_t *vw = &VIEW[ui.view];
+    uint16_t col = GRP_COLOR[vw->grp];
+    char t[40];
+    uint32_t now = plat_ms(), k;
+    cv_begin(240, 144, C_BLACK);
+    t[0] = 0;
+    if (vw->nsec) {
+        char n[8];
+        text_cat(t, SEC[cur_sec()].title);
+        if (vw->nsec > 1) {
+            text_cat(t, "  ");
+            int_text(ui.sec + 1, n);
+            text_cat(t, n);
+            text_cat(t, "/");
+            int_text(vw->nsec, n);
+            text_cat(t, n);
+        }
+    } else if (vw->jl != JL_NONE) {
+        text_cat(t, "SELECT sceglie, ALGO: dentro/fuori");
+    }
+    cv_text(6, 4, &FONT_XS, t, col);
+    if (vw->jl != JL_NONE) {
+        draw_list(col);
+    } else if (ui.view == V_HOME) {
+        draw_home(col);
+        {   /* the four knobs of HOME, below the bars */
+            static const int32_t X[4] = {4, 62, 120, 178};
+            for (k = 0; k < 4u; k++) {
+                const prm_t *p = &SEC[S_HOME].p[k];
+                char s[24];
+                int v = k == 0 ? mix_v[ui.cur] : k == 3 ? srm_v[ui.serum] : pv[S_HOME][k];
+                int hot = ui.turn_t[k] && now - ui.turn_t[k] < 300u;
+                value_text(p, v, s);
+                cv_text(X[k], 114, &FONT_XS, k == 0 ? MIX_NAME[ui.cur] : k == 3 ? O_SERUM[ui.serum] : p->name, C_GRAY);
+                cv_text(X[k], 126, &FONT_B, s, hot ? C_WHITE : col);
+            }
+        }
+    } else if (vw->nsec) {
+        for (k = 0; k < 4u; k++) {
+            const prm_t *p = &SEC[cur_sec()].p[k];
+            draw_knob(4 + (int32_t)k * 59, (int)k, p, pv[cur_sec()][k], col, ui.turn_t[k] && now - ui.turn_t[k] < 300u);
+        }
+    }
+    cv_blit(0, 36);
+}
+
+static void draw_keys(void)
+{
+    static const uint8_t WK[16] = PLAT_WHITE_KEYS, BK[11] = PLAT_BLACK_KEYS;
+    static const uint8_t AT[11] = {0, 1, 2, 4, 5, 7, 8, 9, 11, 12, 14};
+    uint32_t i;
+    char t[16];
+    uint16_t col = GRP_COLOR[VIEW[ui.view].grp];
+    cv_begin(240, 60, C_BLACK);
+    for (i = 0; i < 16u; i++) {
+        uint32_t k = WK[i];
+        cv_rect(4 + (int32_t)i * 14, 14, 13, 14, (ui.keys >> k & 1u) ? col : C_DIM);
+    }
+    for (i = 0; i < 11u; i++) {
+        uint32_t k = BK[i];
+        cv_rect(4 + (int32_t)AT[i] * 14 + 8, 0, 11, 12, (ui.keys >> k & 1u) ? col : C_LINE);
+    }
+    cv_text(4, 36, &FONT_XS, "OTTAVA", C_GRAY);
+    t[0] = set.octave < 0 ? '-' : '+';
+    t[1] = (char)('0' + (set.octave < 0 ? -set.octave : set.octave));
+    t[2] = 0;
+    cv_text(54, 36, &FONT_XS, t, col);
+    cv_text(90, 36, &FONT_XS, "CANALE", C_GRAY);
+    {
+        char n[8];
+        int_text((int)set.chan + 1, n);
+        cv_text(140, 36, &FONT_XS, n, col);
+    }
+    if (set_dirty)
+        cv_text(180, 36, &FONT_XS, "SAVE: tieni premuto", C_DIM);
+    cv_blit(0, 180);
+}
+
+static void draw(void)
+{
+    draw_header();
+    draw_body();
+    draw_keys();
+}
+
 void app_ui_init(void)
 {
-    static uint8_t booted;
-    ui_init();
-    if (!booted && FM1B_BLE && plat_ble_state() == BLE_OFF)
-        ui_say("BLUETOOTH OFF", "AFTER A CRASH");   /* not twice in a row: SAVE on Setup's Bluetooth page starts it */
-    booted = 1;
-}
-void app_frame(void) { ui_frame(); }
-void app_input_only(void) { ui_input_only(); }
-void app_say(const char *a, const char *b) { ui_say(a, b); }
-void app_splash(void)                    /* ui.c's paper and ink */
-{
-    lcd_fill(0, 0, 240, 240, RGB(251, 248, 241));
-    cv_begin(240, 64, RGB(251, 248, 241));
-    {
-        int32_t w = text_w(&FONT_L, APP_NAME);
-        cv_text((240 - w) / 2, 0, &FONT_L, APP_NAME, RGB(30, 43, 90));
-        cv_rect((240 - w) / 2, 37, w, 2, RGB(229, 72, 46));
-        w = text_w(&FONT_S, APP_TAGLINE);
-        cv_text((240 - w) / 2, 44, &FONT_S, APP_TAGLINE, RGB(122, 128, 152));
-    }
-    cv_blit(0, 92);
+    uint32_t s, k;
+    touch_on(1);
+    for (s = 0; s < (uint32_t)NSEC; s++)
+        for (k = 0; k < 4u; k++)
+            pv[s][k] = SEC[s].p[k].def;
+    ui.view = V_HOME;
+    ui.sec = 0;
+    lcd_fill(0, 0, 240, 240, C_BLACK);
+    ui.redraw = 1;
 }
 
-#ifdef PLAT_HOST
-#include "host.c"                        /* the host simulator's part: checks and commands */
-#endif
+void app_frame(void)
+{
+    static uint32_t last_ms;
+    uint32_t now = plat_ms();
+    input();
+    leds();
+    if (ui.msg_until && now >= ui.msg_until) {
+        ui.msg_until = 0;
+        ui.redraw = 1;
+    }
+    if (now - last_ms >= 100u) {          /* the knobs' brightness after a turn goes back down */
+        last_ms = now;
+        if (ui.turn_t[0] || ui.turn_t[1] || ui.turn_t[2] || ui.turn_t[3])
+            ui.redraw = 1;
+    }
+    if (ui.redraw) {
+        ui.redraw = 0;
+        draw();
+    }
+}
