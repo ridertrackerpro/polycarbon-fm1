@@ -145,7 +145,7 @@ static uint8_t pv[NSEC][4];              /* what each knob shows (and last sent)
 enum { G_MODE, G_SOUND, G_SYS, NGRP };
 static const uint16_t GRP_COLOR[NGRP] = {RGB(255, 176, 40), RGB(70, 200, 210), RGB(190, 130, 255)};
 enum { V_HOME, V_JACKS, V_ARP, V_ARP2, V_SEQ, V_FREE, V_LOOP, V_DRUMS, V_BASS, V_SERUM, V_FX, V_FX2, V_OSC, V_ENV, V_LFO,
-       V_LFO2, V_FILT, V_SAVE, V_SAVE2, NV };
+       V_LFO2, V_FILT, V_SAVE, V_SAVE2, V_LEVELS, NV };
 typedef struct {
     const char *name;
     uint8_t grp, sec0, nsec, jl, page_jack, xl;   /* page_jack: the jack put in when the screen opens (255: none) */
@@ -170,6 +170,7 @@ static const view_t VIEW[NV] = {
     [V_FILT] = {"FILTRI", G_SOUND, S_HPF, 2, JL_NONE, 255},
     [V_SAVE] = {"PRESET", G_SYS, S_SAVE, 1, JL_NONE, 255},
     [V_SAVE2] = {"ACCORDATURA", G_SYS, S_SAVE2, 1, JL_NONE, 255},
+    [V_LEVELS] = {"SUONI ATTIVI", G_MODE, 0, 0, JL_NONE, 255, 0},
 };
 /* the button of each group: its first and its second screen (255: none) */
 static const uint8_t BTN_V[NB][2] = {
@@ -277,6 +278,58 @@ static int32_t accel(int k, int32_t e)
     return e * (dt < 20u ? 4 : dt < 50u ? 2 : 1);
 }
 
+/* live levels (PolyCarbon, SysEx 06): id 0..6 the mixer's channels, 8 + n the drum sound n; peak and volume 0..127 */
+static struct { uint8_t pk, vol, disp; uint32_t t; } lv[48];
+static const char *const DR_NAME[8] = {"BD", "SD", "LT", "HT", "CH", "OH", "CY", "CP"};
+
+static int lv_rows(uint8_t *ids)         /* the seven channels always, then every drum sound sounding in the last 4 s */
+{
+    int n = 0, k;
+    uint32_t now = plat_ms();
+    for (k = 0; k < 7; k++)
+        ids[n++] = (uint8_t)k;
+    for (k = 8; k < 48; k++)
+        if (lv[k].t && now - lv[k].t < 4000u)
+            ids[n++] = (uint8_t)k;
+    return n;
+}
+
+static void lv_name(int id, char *t)
+{
+    t[0] = 0;
+    if (id < 7) {
+        text_cat(t, MIX_NAME[id]);
+    } else if (id - 8 < 8) {
+        text_cat(t, DR_NAME[id - 8]);
+    } else {
+        char n[8];
+        text_cat(t, "CAMP ");
+        int_text(id - 8 - 7, n);
+        text_cat(t, n);
+    }
+}
+
+static void lv_volume(int32_t e)         /* K2 on SUONI ATTIVI: the volume of the chosen row */
+{
+    uint8_t ids[48];
+    int n = lv_rows(ids), id, nv;
+    if (ui.cur >= n)
+        ui.cur = (uint8_t)(n - 1);
+    id = ids[ui.cur];
+    nv = (int)(id < 7 ? mix_v[id] : lv[id].vol) + accel(1, e);
+    if (nv < 0) nv = 0;
+    if (nv > 127) nv = 127;
+    if (id < 7) {
+        mix_v[id] = (uint8_t)nv;
+        send_cc(MIX_CC[id], (uint32_t)nv);
+    } else {
+        lv[id].vol = (uint8_t)nv;
+        send_cc(118, (uint32_t)(id - 8));
+        send_cc(119, (uint32_t)nv);
+    }
+    ui.redraw = 1;
+}
+
 static const uint8_t XL[3] = {JL_M, JL_C, JL_D};
 static const char *const XL_TITLE[3] = {"MODIFICATORI", "EFFETTI 1", "EFFETTI 2"};
 static int nsections(void) { const view_t *w = &VIEW[ui.view]; return w->nsec + (w->xl ? 3 : 0); }
@@ -301,6 +354,18 @@ static void knob_turn(int k, int32_t e)
     uint8_t *v;
     uint32_t cc;
     int nv;
+    if (ui.view == V_LEVELS) {            /* K1 scrolls, K2 volume */
+        if (k == 0) {
+            uint8_t ids[48];
+            int n = lv_rows(ids), c = (int)ui.cur + (e > 0 ? 1 : -1);
+            if (c >= 0 && c < n)
+                ui.cur = (uint8_t)c;
+            ui.redraw = 1;
+        } else if (k == 1) {
+            lv_volume(e);
+        }
+        return;
+    }
     if (alist() != JL_NONE) {             /* a list: K1 chooses the line */
         if (k == 0) {
             int n = JLIST[alist()].n, c = (int)ui.cur + (e > 0 ? 1 : -1);
@@ -399,6 +464,8 @@ static void button_press(int b)
         app_say("OTTAVA", t);
     } else if (b == B_SAVE) {
         ui.save_t = plat_ms();           /* a tap: the screen; held: the settings are saved */
+    } else if (b == B_HOME) {             /* HOME, then the live levels, then every jack */
+        enter_view(ui.view == V_HOME ? V_LEVELS : ui.view == V_LEVELS ? V_JACKS : V_HOME);
     } else if (v0 != 255) {
         if (ui.view == v0 && v1 != 255)
             enter_view(v1);
@@ -429,6 +496,11 @@ static void select_turn(int32_t e)
     if (vw->jl != JL_NONE) {
         n = JLIST[vw->jl].n;
         if ((int)ui.cur + d >= 0 && (int)ui.cur + d < n)
+            ui.cur = (uint8_t)(ui.cur + d);
+    } else if (ui.view == V_LEVELS) {
+        uint8_t ids[48];
+        int nr = lv_rows(ids);
+        if ((int)ui.cur + d >= 0 && (int)ui.cur + d < nr)
             ui.cur = (uint8_t)(ui.cur + d);
     } else if (ui.view == V_HOME) {
         if ((int)ui.cur + d >= 0 && (int)ui.cur + d < 7)
@@ -558,6 +630,20 @@ int app_sysex(const uint8_t *p, uint32_t n)
     } else if (p[3] == 3u) {
         for (i = 4; i + 1u < n; i += 2u)
             cc_in(p[i], p[i + 1u]);
+    } else if (p[3] == 6u) {
+        for (i = 4; i + 2u < n; i += 3u) {
+            uint32_t id = p[i] & 127u;
+            if (id >= 48u)
+                continue;
+            lv[id].pk = p[i + 1u] & 127u;
+            lv[id].vol = p[i + 2u] & 127u;
+            if (lv[id].pk > lv[id].disp)
+                lv[id].disp = lv[id].pk;
+            if (lv[id].pk)
+                lv[id].t = plat_ms();
+            if (id < 7u)
+                mix_v[id] = lv[id].vol;
+        }
     } else if (p[3] == 5u && n >= 41u) {
         for (i = 0; i < 37u; i++)
             pc.sq[i] = p[4u + i] & 127u;
@@ -649,7 +735,7 @@ static void leds(void)
 {
     uint32_t now = plat_ms(), lb = (1u << NB) - 1u, b;
     for (b = 0; b < (uint32_t)NB; b++)
-        if (BTN_V[b][0] == ui.view || BTN_V[b][1] == ui.view) {
+        if (BTN_V[b][0] == ui.view || BTN_V[b][1] == ui.view || (b == B_HOME && ui.view == V_LEVELS)) {
             uint32_t period = BTN_V[b][1] == ui.view ? 160u : 400u;
             if ((now / period) & 1u)
                 lb &= ~(1u << b);
@@ -833,6 +919,36 @@ static void draw_seq(uint16_t col)       /* the step sequencer: 32 steps as a li
     cv_text(6, 128, &FONT_XS, SQ_HINT[mode][1], C_GRAY);
 }
 
+static void draw_levels(uint16_t col)    /* every channel and every sound sounding: a live meter and its volume */
+{
+    uint8_t ids[48];
+    int n = lv_rows(ids), first, i, seg;
+    char t[16], v[10];
+    if (ui.cur >= n)
+        ui.cur = (uint8_t)(n - 1);
+    first = (int)ui.cur - 3;
+    if (first < 0)
+        first = 0;
+    if (first + 7 > n)
+        first = n - 7 < 0 ? 0 : n - 7;
+    for (i = 0; i < 7 && first + i < n; i++) {
+        int id = ids[first + i], sel = first + i == (int)ui.cur;
+        int32_t y = 18 + i * 17;
+        int vol = id < 7 ? mix_v[id] : lv[id].vol, lit = (int)lv[id].disp * 22 / 127;
+        if (sel)
+            cv_rect(2, y - 1, 236, 16, C_LINE);
+        lv_name(id, t);
+        cv_text(6, y, &FONT_XS, t, sel ? C_WHITE : C_GRAY);
+        for (seg = 0; seg < 22; seg++) {
+            uint16_t c = seg < 17 ? RGB(80, 220, 120) : seg < 20 ? RGB(255, 200, 40) : RGB(240, 70, 60);
+            cv_rect(62 + seg * 5, y + 2, 4, 10, seg < lit ? c : C_DIM);
+        }
+        int_text(id < 7 ? vol * 100 / 127 : vol * 150 / 127, v);
+        text_cat(v, "%");
+        cv_text(184, y, &FONT_XS, v, sel ? C_WHITE : col);
+    }
+}
+
 static void draw_body(void)
 {
     const view_t *vw = &VIEW[ui.view];
@@ -858,9 +974,13 @@ static void draw_body(void)
         }
     } else if (vw->jl != JL_NONE) {
         text_cat(t, "SELECT sceglie, ALGO: dentro/fuori");
+    } else if (ui.view == V_LEVELS) {
+        text_cat(t, "SUONANO ORA  K1 scorri, K2 volume");
     }
     cv_text(6, 4, &FONT_XS, t, col);
-    if (alist() != JL_NONE) {
+    if (ui.view == V_LEVELS) {
+        draw_levels(col);
+    } else if (alist() != JL_NONE) {
         draw_list(col);
     } else if (ui.view == V_SEQ) {
         draw_seq(col);
@@ -951,6 +1071,12 @@ void app_frame(void)
     leds();
     if (ui.msg_until && now >= ui.msg_until) {
         ui.msg_until = 0;
+        ui.redraw = 1;
+    }
+    if (ui.view == V_LEVELS && now - last_ms >= 70u) {   /* the meters fall back */
+        int q;
+        for (q = 0; q < 48; q++)
+            lv[q].disp = lv[q].disp > lv[q].pk + 6u ? (uint8_t)(lv[q].disp - 6u) : lv[q].pk;
         ui.redraw = 1;
     }
     if (now - last_ms >= 100u) {          /* the knobs' brightness after a turn goes back down */

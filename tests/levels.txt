@@ -1,0 +1,9 @@
+wait 300
+sysex F0 7D 50 43 06 00 64 6E 01 28 64 03 78 5A 04 3C 64 06 50 64 08 7D 5A 09 3C 50 0C 5A 46 14 6E 3C F7
+wait 50
+tap HOME
+turn K1 8
+turn K2 5
+wait 100
+shot 30_livelli.png
+out
