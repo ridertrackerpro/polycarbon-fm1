@@ -79,10 +79,11 @@ static const uint8_t JL_ARP2[] = {2, 3, 7};
 static const uint8_t JL_FX[] = {29, 30, 31, 21, 32, 33, 24, 23, 22};
 static const uint8_t JL_FX2[] = {25, 26, 27, 28, 20, 17, 34, 14, 4};
 static const uint8_t JL_LFO2[] = {15, 16, 18, 19, 5};
+static const uint8_t JL_MOD[] = {2, 3, 7, 5, 4, 16, 14, 15, 18, 19, 17, 20};   /* SPLIT HOLD FOLLOW OCT SUB BOTH KICK LFO WIDER UNISON DETUNE PING PONG WHITE */
 typedef struct { const uint8_t *id; uint8_t n; } jlist_t;
-enum { JL_NONE, JL_A, JL_B, JL_C, JL_D, JL_E, NJL };
+enum { JL_NONE, JL_A, JL_B, JL_C, JL_D, JL_E, JL_M, NJL };
 static const jlist_t JLIST[NJL] = {
-    {0, 0}, {JL_ALL, NJACK}, {JL_ARP2, 3}, {JL_FX, 9}, {JL_FX2, 9}, {JL_LFO2, 5}};
+    {0, 0}, {JL_ALL, NJACK}, {JL_ARP2, 3}, {JL_FX, 9}, {JL_FX2, 9}, {JL_LFO2, 5}, {JL_MOD, 12}};
 
 static void jack_set(int j, int in)
 {
@@ -147,19 +148,19 @@ enum { V_HOME, V_JACKS, V_ARP, V_ARP2, V_SEQ, V_FREE, V_LOOP, V_DRUMS, V_BASS, V
        V_LFO2, V_FILT, V_SAVE, V_SAVE2, NV };
 typedef struct {
     const char *name;
-    uint8_t grp, sec0, nsec, jl, page_jack;   /* page_jack: the jack put in when the screen opens (255: none) */
+    uint8_t grp, sec0, nsec, jl, page_jack, xl;   /* page_jack: the jack put in when the screen opens (255: none) */
 } view_t;
 static const view_t VIEW[NV] = {
     [V_HOME] = {"HOME", G_MODE, S_HOME, 1, JL_NONE, 9},
     [V_JACKS] = {"TUTTI I JACK", G_MODE, 0, 0, JL_A, 255},
-    [V_ARP] = {"ARP", G_MODE, S_ARP, 1, JL_NONE, 0},
+    [V_ARP] = {"ARP", G_MODE, S_ARP, 1, JL_NONE, 0, 1},
     [V_ARP2] = {"SPLIT E HOLD", G_MODE, 0, 0, JL_B, 255},
-    [V_SEQ] = {"SEQ", G_MODE, S_SEQ, 1, JL_NONE, 1},
-    [V_FREE] = {"FREE", G_MODE, S_FREE, 1, JL_NONE, 13},
-    [V_LOOP] = {"LIVE LOOP", G_MODE, S_LOOP, 1, JL_NONE, 6},
-    [V_DRUMS] = {"DRUMS", G_MODE, S_DRUMS, 1, JL_NONE, 12},
-    [V_BASS] = {"BASS", G_MODE, S_BASS, 1, JL_NONE, 8},
-    [V_SERUM] = {"SERUM", G_MODE, S_SERUM, 2, JL_NONE, 10},
+    [V_SEQ] = {"SEQ", G_MODE, S_SEQ, 1, JL_NONE, 1, 1},
+    [V_FREE] = {"FREE", G_MODE, S_FREE, 1, JL_NONE, 13, 1},
+    [V_LOOP] = {"LIVE LOOP", G_MODE, S_LOOP, 1, JL_NONE, 6, 1},
+    [V_DRUMS] = {"DRUMS", G_MODE, S_DRUMS, 1, JL_NONE, 12, 1},
+    [V_BASS] = {"BASS", G_MODE, S_BASS, 1, JL_NONE, 8, 1},
+    [V_SERUM] = {"SERUM", G_MODE, S_SERUM, 2, JL_NONE, 10, 1},
     [V_FX] = {"EFFETTI 1", G_SOUND, 0, 0, JL_C, 255},
     [V_FX2] = {"EFFETTI 2", G_SOUND, 0, 0, JL_D, 255},
     [V_OSC] = {"OSCILLATORI", G_SOUND, S_VCO1, 3, JL_NONE, 255},
@@ -276,6 +277,17 @@ static int32_t accel(int k, int32_t e)
     return e * (dt < 20u ? 4 : dt < 50u ? 2 : 1);
 }
 
+static const uint8_t XL[3] = {JL_M, JL_C, JL_D};
+static const char *const XL_TITLE[3] = {"MODIFICATORI", "EFFETTI 1", "EFFETTI 2"};
+static int nsections(void) { const view_t *w = &VIEW[ui.view]; return w->nsec + (w->xl ? 3 : 0); }
+static int in_xlist(void) { const view_t *w = &VIEW[ui.view]; return w->xl && ui.sec >= w->nsec; }
+static int alist(void)                   /* the list on screen: the screen's own, or a page's extra section; JL_NONE: none */
+{
+    const view_t *w = &VIEW[ui.view];
+    if (w->jl != JL_NONE)
+        return w->jl;
+    return in_xlist() ? XL[ui.sec - w->nsec] : JL_NONE;
+}
 static int cur_sec(void) { return VIEW[ui.view].sec0 + ui.sec; }
 static const prm_t *knob_prm(int k)      /* the knob's parameter on this screen; HOME's two change with SELECT and ALGO */
 {
@@ -289,6 +301,15 @@ static void knob_turn(int k, int32_t e)
     uint8_t *v;
     uint32_t cc;
     int nv;
+    if (alist() != JL_NONE) {             /* a list: K1 chooses the line */
+        if (k == 0) {
+            int n = JLIST[alist()].n, c = (int)ui.cur + (e > 0 ? 1 : -1);
+            if (c >= 0 && c < n)
+                ui.cur = (uint8_t)c;
+            ui.redraw = 1;
+        }
+        return;
+    }
     if (vw->nsec == 0)
         return;
     p = knob_prm(k);
@@ -343,9 +364,24 @@ static void enter_view(int v)
     app_say(VIEW[v].name, "");
 }
 
+static void jacks_all_out(void)          /* every jack PolyCarbon shows lit goes out (what the FM-1 put in has no cable to pull) */
+{
+    int j, n = 0;
+    for (j = 0; j < NJACK; j++)
+        if (jack_on[j]) {
+            jack_set(j, 0);
+            n++;
+        }
+    app_say("TUTTI I JACK", n ? "FUORI" : "GIA' FUORI");
+}
+
 static void button_press(int b)
 {
     uint8_t v0 = BTN_V[b][0], v1 = BTN_V[b][1];
+    if (b == B_HOME && ui.shift) {   /* SHIFT + HOME: all jacks out */
+        jacks_all_out();
+        return;
+    }
     if (b == B_REC) {
         ui.shift = 1;
         send_shift(127);
@@ -397,19 +433,20 @@ static void select_turn(int32_t e)
     } else if (ui.view == V_HOME) {
         if ((int)ui.cur + d >= 0 && (int)ui.cur + d < 7)
             ui.cur = (uint8_t)(ui.cur + d);
-    } else if (vw->nsec > 1) {
-        if ((int)ui.sec + d >= 0 && (int)ui.sec + d < vw->nsec)
+    } else if (nsections() > 1) {         /* SELECT: the screen's sections, then the page's own switches */
+        if ((int)ui.sec + d >= 0 && (int)ui.sec + d < nsections()) {
             ui.sec = (uint8_t)(ui.sec + d);
+            ui.cur = 0;
+        }
     }
     ui.redraw = 1;
 }
 
 static void algo_turn(int32_t e)
 {
-    const view_t *vw = &VIEW[ui.view];
     int d = e > 0 ? 1 : -1;
-    if (vw->jl != JL_NONE) {              /* right: the jack in; left: out */
-        int j = JLIST[vw->jl].id[ui.cur];
+    if (alist() != JL_NONE) {             /* right: the jack in; left: out */
+        int j = JLIST[alist()].id[ui.cur];
         if (jack_on[j] != (d > 0)) {
             jack_set(j, d > 0);
             app_say(JACK_NAME[j], d > 0 ? "IN" : "OUT");
@@ -706,7 +743,7 @@ static void draw_home(uint16_t col)   /* the mixer: seven bars, the chosen chann
 
 static void draw_list(uint16_t col)   /* a list of jacks: the line chosen with SELECT, ON / OFF */
 {
-    const jlist_t *jl = &JLIST[VIEW[ui.view].jl];
+    const jlist_t *jl = &JLIST[alist()];
     int32_t first = (int32_t)ui.cur - 3, i;
     if (first < 0)
         first = 0;
@@ -806,23 +843,27 @@ static void draw_body(void)
     t[0] = 0;
     if (vw->nsec) {
         char n[8];
-        text_cat(t, SEC[cur_sec()].title);
-        if (vw->nsec > 1) {
+        if (in_xlist())
+            text_cat(t, XL_TITLE[ui.sec - vw->nsec]);
+        else
+            text_cat(t, SEC[cur_sec()].title);
+        if (nsections() > 1) {
             text_cat(t, "  ");
             int_text(ui.sec + 1, n);
             text_cat(t, n);
             text_cat(t, "/");
-            int_text(vw->nsec, n);
+            int_text(nsections(), n);
             text_cat(t, n);
+            text_cat(t, in_xlist() ? "  K1 riga, ALGO on/off" : "  SELECT: sezioni");
         }
     } else if (vw->jl != JL_NONE) {
         text_cat(t, "SELECT sceglie, ALGO: dentro/fuori");
     }
     cv_text(6, 4, &FONT_XS, t, col);
-    if (ui.view == V_SEQ) {
-        draw_seq(col);
-    } else if (vw->jl != JL_NONE) {
+    if (alist() != JL_NONE) {
         draw_list(col);
+    } else if (ui.view == V_SEQ) {
+        draw_seq(col);
     } else if (ui.view == V_HOME) {
         draw_home(col);
         {   /* the four knobs of HOME, below the bars */
