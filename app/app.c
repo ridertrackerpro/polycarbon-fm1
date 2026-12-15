@@ -426,6 +426,7 @@ static void algo_turn(int32_t e)
  * 01 page flags dest kit | 02 five bytes of 7 jack bits | 03 pairs cc value | 04 preset index (2 bytes) and its name */
 static struct {
     uint8_t page, flags, dest, kit;
+    uint8_t sq[37];                      /* the sequencer: mode slot length playing+1 cursor, then 32 notes (127 rest) */
     uint8_t seen, shift;                 /* a state message came in; PolyCarbon's Shift */
     uint32_t t;                          /* when the last one came */
     char name[25];
@@ -520,6 +521,9 @@ int app_sysex(const uint8_t *p, uint32_t n)
     } else if (p[3] == 3u) {
         for (i = 4; i + 1u < n; i += 2u)
             cc_in(p[i], p[i + 1u]);
+    } else if (p[3] == 5u && n >= 41u) {
+        for (i = 0; i < 37u; i++)
+            pc.sq[i] = p[4u + i] & 127u;
     } else if (p[3] == 4u && n >= 6u) {
         uint32_t idx = (uint32_t)(p[4] & 127u) << 7 | (p[5] & 127u);
         set.program = (uint8_t)(idx > 127u ? 127u : idx);
@@ -719,6 +723,79 @@ static void draw_list(uint16_t col)   /* a list of jacks: the line chosen with S
     }
 }
 
+static const char *const SQ_MODE[5] = {"NON INSERITO", "REGISTRA", "FERMO", "PLAY", "REVISIONE"};
+static const char *const SQ_HINT[5][2] = {{"Il jack SEQ non e' inserito:", "premi SEQ per inserirlo"},
+                                          {"Suona la nota del passo", "REC tocco = passo dopo, REC 2 s = fine"},
+                                          {"REC tocco = Play", "Una nota = nuova sequenza"},
+                                          {"REC tocco = Stop", "Un tasto = trasporta la sequenza"},
+                                          {"Nota = cambia il passo", "REC 4 s = passo di pausa"}};
+
+static void draw_seq(uint16_t col)       /* the step sequencer: 32 steps as a little piano roll, what to do, K1..K3 */
+{
+    uint32_t i, mode = pc.sq[0] < 5u ? pc.sq[0] : 0u, len = pc.sq[2], play = pc.sq[3], cur = pc.sq[4];
+    uint32_t now = plat_ms();
+    char t[24], n[8];
+    for (i = 0; i < 32u; i++) {
+        int32_t x = 4 + (int32_t)(i % 16u) * 14, y = 18 + (int32_t)(i / 16u) * 30;
+        uint32_t note = pc.sq[5u + i];
+        int in = i < len || (mode == 1u && i <= cur);
+        int hot = (play && i + 1u == play) || (mode == 1u && i == cur) || (mode == 4u && i == cur);
+        if (in) {
+            cv_rect(x, y, 13, 28, hot ? C_LINE : C_BLACK);
+            cv_rect(x, y + 26, 13, 2, C_DIM);
+            if (note < 127u) {
+                int32_t ry = y + 23 - (int32_t)(((int32_t)note - 36) * 22 / 60);
+                if (ry < y) ry = y;
+                if (ry > y + 23) ry = y + 23;
+                cv_rect(x + 1, ry, 11, 4, hot ? C_WHITE : col);
+            }
+        } else {
+            cv_rect(x, y + 26, 13, 2, C_LINE);
+        }
+    }
+    t[0] = 0;
+    text_cat(t, SQ_MODE[mode]);
+    if (!pc.seen)
+        t[0] = 0, text_cat(t, "PC non collegato");
+    cv_text(110, 4, &FONT_XS, t, (mode == 1u && ((now / 350u) & 1u)) ? C_WHITE : col);
+    {   /* K1 variation, K2 slot, K3 speed */
+        static const int32_t X[3] = {4, 92, 170};
+        static const char *const L[3] = {"Variazione", "Slot", "Velocita'"};
+        uint32_t k;
+        for (k = 0; k < 3u; k++) {
+            uint32_t v = pv[S_SEQ][k];
+            int hot = ui.turn_t[k] && now - ui.turn_t[k] < 300u;
+            t[0] = 0;
+            if (k == 0u) {
+                uint32_t z = v * 21u / 128u;
+                if (z == 0u)
+                    text_cat(t, "REGISTRATO");
+                else if (z == 19u)
+                    text_cat(t, "SPLIT");
+                else if (z >= 20u)
+                    text_cat(t, "ARP");
+                else {
+                    text_cat(t, "VAR ");
+                    int_text((int32_t)z, n);
+                    text_cat(t, n);
+                }
+            } else if (k == 1u) {
+                text_cat(t, "SLOT ");
+                int_text((int32_t)(v * 8u / 128u) + 1, n);
+                text_cat(t, n);
+            } else {
+                int_text((int32_t)(v * 100u / 127u), n);
+                text_cat(t, n);
+                text_cat(t, "%");
+            }
+            cv_text(X[k], 80, &FONT_XS, L[k], C_GRAY);
+            cv_text(X[k], 94, &FONT_B, t, hot ? C_WHITE : col);
+        }
+    }
+    cv_text(6, 114, &FONT_XS, SQ_HINT[mode][0], C_GRAY);
+    cv_text(6, 128, &FONT_XS, SQ_HINT[mode][1], C_GRAY);
+}
+
 static void draw_body(void)
 {
     const view_t *vw = &VIEW[ui.view];
@@ -742,7 +819,9 @@ static void draw_body(void)
         text_cat(t, "SELECT sceglie, ALGO: dentro/fuori");
     }
     cv_text(6, 4, &FONT_XS, t, col);
-    if (vw->jl != JL_NONE) {
+    if (ui.view == V_SEQ) {
+        draw_seq(col);
+    } else if (vw->jl != JL_NONE) {
         draw_list(col);
     } else if (ui.view == V_HOME) {
         draw_home(col);
@@ -796,7 +875,7 @@ static void draw_keys(void)
     }
     {
         int live = pc.seen && plat_ms() - pc.t < 4000u;
-        cv_text(180, 36, &FONT_XS, live ? "PolyCarbon OK" : "PolyCarbon --", live ? col : C_DIM);
+        cv_text(200, 36, &FONT_XS, live ? "PC ok" : "PC --", live ? col : C_DIM);
     }
     if (set_dirty)
         cv_text(4, 48, &FONT_XS, "SAVE: tieni premuto 1 secondo", C_DIM);

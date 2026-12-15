@@ -1,0 +1,48 @@
+wait 900
+shot 01_home.png
+turn K1 10
+turn SELECT 2
+turn K1 -20
+turn K3 5
+wait 300
+shot 02_home_mixer.png
+tap ARP
+turn K1 20
+turn K2 8
+wait 300
+shot 03_arp.png
+tap ARP
+turn SELECT 3
+turn ALGO 1
+wait 300
+shot 04_split_hold.png
+tap HOME
+tap HOME
+turn SELECT 4
+turn ALGO 1
+wait 300
+shot 05_jacks.png
+tap SEL
+turn K1 1
+turn K2 30
+wait 300
+shot 06_osc.png
+press REC
+key 7 down 90
+wait 200
+shot 07_shift_key.png
+release REC
+key 7 up
+tap GLO
+tap GLO
+wait 200
+shot 08_serum.png
+tap EDIT
+turn K1 40
+wait 200
+shot 09_filtri.png
+sysex F0 7D 50 43 04 00 05 4D 79 20 50 61 64 F7
+sysex F0 7D 50 43 01 04 02 00 01 F7
+sysex F0 7D 50 43 02 07 00 00 00 00 F7
+wait 300
+shot 10_stato_pc.png

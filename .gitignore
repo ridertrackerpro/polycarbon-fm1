@@ -1,5 +1,6 @@
-build/
-.DS_Store
-__pycache__/
 *.o
+.DS_Store
 .github/
+__pycache__/
+app/build/
+build/
